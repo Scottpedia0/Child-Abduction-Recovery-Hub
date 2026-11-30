@@ -6,21 +6,27 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test test/*.test.js",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
     "@google/genai": "*",
     "@vercel/analytics": "^1.4.1",
+    "@vercel/firewall": "^1.2.6",
     "firebase": "^10.12.3",
+    "html2canvas": "^1.4.1",
+    "jose": "^6.2.18",
     "jspdf": "^2.5.1",
-    "html2canvas": "^1.4.1"
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
   },
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "@types/react": "^18.2.66",
     "@types/react-dom": "^18.2.22",
     "@vitejs/plugin-react": "^4.2.1",
+    "typescript": "^7.0.2",
     "vite": "^5.2.0"
   }
 }
