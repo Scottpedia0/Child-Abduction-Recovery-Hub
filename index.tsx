@@ -7011,7 +7011,8 @@ const App: React.FC = () => {
                             <h3>Quick Links</h3>
                             <div className="footer-links">
                                <a onClick={() => navigateTo('dashboard')}>Home</a>
-                               <a onClick={() => navigateTo('howItWorks')}>How This Works</a>
+                               <a href="/how-it-works/">How This Works</a>
+                               <a href="/case-timeline-template/">Printable Case Timeline</a>
                                <a onClick={() => navigateTo('knowledgeBase')}>Knowledge Base</a>
                                <a onClick={() => navigateTo('dataManagement')}>Data Management</a>
                                <a onClick={() => navigateTo('termsOfService')}>Terms of Service</a>

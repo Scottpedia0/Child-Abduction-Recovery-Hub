@@ -7,6 +7,12 @@
 
 ---
 
+## Use Recovery Hub
+
+- [Open the free Recovery Hub](https://hub.rescuecharlotte.org/) to organize tasks, documents, contacts, expenses, and case updates.
+- [See how Recovery Hub works](https://hub.rescuecharlotte.org/how-it-works/) before setting up a case.
+- [Use the printable case timeline template](https://hub.rescuecharlotte.org/case-timeline-template/) to record events, source documents, and follow-ups.
+
 ## 🚀 GO LIVE MANUAL (Deployment Guide)
 
 To take this app from code to a live website, follow these steps:
