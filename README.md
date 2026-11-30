@@ -58,11 +58,11 @@ To take this app from code to a live website, follow these steps:
 
 AI requests go through `/api/ai`. Never configure a `VITE_` Gemini key or inject a private key with Vite `define`. Firebase's public web configuration stays in the browser as intended.
 
-As of 2026-11-30, AI is intentionally unavailable: the previously published Gemini key was already invalid. No replacement shared key is enabled in production. The app shows this status; local case records and manual tools remain available. Restore AI only with a dedicated credential and an agreed provider budget. Firebase anonymous signup currently returns `ADMIN_ONLY_OPERATION`; guest access must also be enabled in the existing Firebase project before a future AI launch. This repair does not change Firebase auth settings or cloud data.
+Configure `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, and a stable `RATE_LIMIT_SECRET` in the Vercel server environment. Generation uses OpenRouter first and can retry through the direct Gemini API. Set `OPENROUTER_MODEL` and `GEMINI_MODEL` to override the defaults of `google/gemini-3.8-flash` and `gemini-3.5-flash`. Set `OPENROUTER_FALLBACK_MODEL` to route a final attempt to another supported multimodal model. If omitted, a second direct Gemini model can be selected with `GEMINI_FALLBACK_MODEL`. The generation routes share one 84-second deadline.
 
-The Vercel function requires server-only `GEMINI_API_KEY` and a private, stable `RATE_LIMIT_SECRET`. It runs in `iad1`. Existing Vercel Firewall rules use fixed 600-second windows: `hub-ai-user` allows 4 calls per verified Firebase UID; `hub-ai-shared` allows 6 calls across users; `hub-ai-voice` allows 1 voice token across users. Each rule matches its `rate_limit_api_id` and uses SDK key bucketing, with HTTP 429 when limited. Missing rules, unavailable counters, or absent secrets fail closed. These are per-region request limits, **not daily spending budgets**.
+Signed-in requests carry a Firebase ID token. Guests use the connection IP supplied by Vercel and can generate without Firebase signup. Set up the `hub-ai-user`, `hub-ai-shared`, and `hub-ai-voice` Vercel Firewall rate-limit rules with SDK key bucketing on the production hostname. Use 600-second windows with 120 requests per identity for `hub-ai-user`, 6,000 requests in total for `hub-ai-shared`, and 12 voice tokens per identity for `hub-ai-voice`. The function checks these before contacting a provider. Preview and production share counters. Voice uses a direct Gemini credential and a short-lived, single-use Live API token. `GEMINI_LIVE_MODEL` can override the default audio model.
 
-Guests use a separate in-memory Firebase auth client so AI cannot enable case-data cloud sync. Generation permits only Gemini 2.5 Pro/Flash, at most 20,000 model-counted input tokens and 8,192 output tokens including thinking. Requests are limited to 4 MB; document files should be under 2.8 MB. Voice uses a single-use model-constrained token, with 60 seconds to connect and a 10-minute message expiry. The function does not log prompts, documents, tokens, or raw provider errors.
+The checked-in client accepts up to 4.4 MB of serialized request data, including base64-encoded attachments. A file under 3 MB generally fits. The server validates the requested output schema and caps each response at 8,192 tokens. For a deployment smoke test, request an action plan from a fresh guest browser, analyze a synthetic document and check the extracted content, then connect a Live Guide session and verify the setup acknowledgment.
 
 Use `vercel dev` to test the API locally; `npm run dev` serves only the frontend. Run `npm test`, `npm run typecheck`, and `npm run build` before deployment.
 
@@ -97,7 +97,7 @@ Use `vercel dev` to test the API locally; `npm run dev` serves only the frontend
 *   **Strategy Brainstormer:** Chat interface to turn concerns into tasks.
 
 ### 📂 Evidence & Logistics
-*   **Digital Vault:** Local-first document storage in IndexedDB; documents selected for AI analysis are sent to Gemini for processing.
+*   **Digital Vault:** Local-first document storage in IndexedDB; documents selected for AI analysis are processed through OpenRouter or the direct Gemini API.
 *   **Unified Timeline:** Merged view of logs, calls, and documents.
 *   **Expense Tracker:** Logs costs for restitution.
 
@@ -111,7 +111,7 @@ Use `vercel dev` to test the API locally; `npm run dev` serves only the frontend
 
 *   **Frontend:** React 18, TypeScript, Vite
 *   **Storage:** localStorage + IndexedDB (browser), with optional Firebase Firestore sync
-*   **AI:** Google Gemini
+*   **AI:** OpenRouter and Google Gemini
 
 ## 📄 License
 [MIT License](LICENSE)

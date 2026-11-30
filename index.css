@@ -177,6 +177,7 @@ label {
 .app-sidebar {
     width: var(--sidebar-width);
     height: 100vh;
+    height: 100dvh;
     background: linear-gradient(180deg, #0f2744 0%, #1a3a5c 100%);
     color: #c8d8e8;
     display: flex;
@@ -211,7 +212,10 @@ label {
     text-overflow: ellipsis;
 }
 
+.sidebar-nav > * { flex-shrink: 0; }
+
 .sidebar-nav {
+    min-height: 0;
     flex: 1;
     padding: 0.5rem 0.5rem;
     overflow-y: auto;
@@ -377,6 +381,7 @@ label {
 }
 
 @media (max-width: 899px) {
+    .app-container { flex-direction: column; }
     .app-sidebar {
         transform: translateX(-100%);
     }
@@ -387,6 +392,8 @@ label {
         display: flex;
     }
     .app-content-area {
+        min-width: 0;
+        min-height: 0;
         margin-left: 0;
     }
     .app-content-area main {
