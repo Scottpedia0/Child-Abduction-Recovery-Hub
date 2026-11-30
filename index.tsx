@@ -1,6 +1,7 @@
+import { createAIClient } from './ai-client';
 import React, { useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import { GoogleGenAI, Type, LiveServerMessage, Modality, FunctionDeclaration } from "@google/genai";
+import { Type, LiveServerMessage, Modality, FunctionDeclaration } from "@google/genai";
 import { initializeApp } from "firebase/app";
 import { getFirestore, collection, getDocs, addDoc, doc, updateDoc, writeBatch, getDoc, deleteDoc, query, where, setDoc, onSnapshot, orderBy } from "firebase/firestore";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User, signInAnonymously } from "firebase/auth";
@@ -298,7 +299,7 @@ const deleteFileFromLocalVault = async (id: string) => {
 
 
 // --- AI CLIENT ---
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+const ai = createAIClient(auth);
 
 // --- COMPONENTS ---
 
@@ -4678,7 +4679,8 @@ const LiveGuide: React.FC<LiveGuideProps> = ({ profile, items, onAddTask, onNavi
             inputSource.connect(inputAnalyser);
             drawVisualizer(inputAnalyser);
 
-            const ws = new WebSocket(`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=${process.env.API_KEY}`);
+            const liveCredential = await ai.liveToken();
+            const ws = new WebSocket(`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=${encodeURIComponent(liveCredential.token)}`);
             websocketRef.current = ws;
 
             // Build system instruction with case context
@@ -4719,7 +4721,7 @@ BEHAVIOR:
                 // Setup with tools and system instruction
                 ws.send(JSON.stringify({
                     setup: {
-                        model: "models/gemini-2.5-flash-native-audio-preview-09-2025",
+                        model: `models/${liveCredential.model}`,
                         generation_config: {
                             response_modalities: ["AUDIO"],
                             temperature: 0.7
@@ -6652,6 +6654,10 @@ const WelcomeDisclaimer: React.FC<{ onDismiss: () => void }> = ({ onDismiss }) =
 
 const App: React.FC = () => {
     const [view, setView] = useState<View>('onboarding');
+    const [aiUnavailable, setAiUnavailable] = useState(false);
+    useEffect(() => {
+        fetch('/api/ai').then(r => r.json()).then(status => setAiUnavailable(!status.enabled)).catch(() => setAiUnavailable(true));
+    }, []);
     const [caseProfile, setCaseProfile] = useState<CaseProfile>({
         childName: '', fromCountry: '', toCountry: '', abductionDate: '', custodyStatus: 'no-order', parentRole: 'mother', isProfileComplete: false
     });
@@ -7162,6 +7168,7 @@ const App: React.FC = () => {
             {/* Main Content Area */}
             <div className="app-content-area">
                 <main>
+                    {aiUnavailable && <div className="signin-nudge-banner" role="status">AI tools are currently unavailable. Your saved case data and manual tools still work.</div>}
                     {/* Sign-in nudge banner at key data entry points */}
                     {showSignInNudge && (
                         <div className="signin-nudge-banner">
