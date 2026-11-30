@@ -22,7 +22,7 @@
   ],
   "functions": {
     "api/ai.js": {
-      "maxDuration": 60
+      "maxDuration": 90
     }
   }
 }

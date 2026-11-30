@@ -1,10 +1,11 @@
+import { caseOwnerKey, pendingSyncKey, caseAccountDecision, caseFingerprint, type VaultDocument, getFilesFromLocalVault, saveFileToLocalVault, updateVaultDocument, deleteFileFromLocalVault, exportCaseBackup, decodeCaseBackup, replaceCaseData } from './lib/case-storage';
 import { createAIClient } from './ai-client';
 import React, { useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Type, LiveServerMessage, Modality, FunctionDeclaration } from "@google/genai";
 import { initializeApp } from "firebase/app";
-import { getFirestore, collection, getDocs, addDoc, doc, updateDoc, writeBatch, getDoc, deleteDoc, query, where, setDoc, onSnapshot, orderBy } from "firebase/firestore";
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User, signInAnonymously } from "firebase/auth";
+import { getFirestore, collection, getDocs, addDoc, doc, updateDoc, writeBatch, getDocFromServer, getDoc, deleteDoc, query, where, setDoc, onSnapshot, orderBy } from "firebase/firestore";
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User, initializeAuth, inMemoryPersistence, browserPopupRedirectResolver, signInAnonymously } from "firebase/auth";
 import { jsPDF } from 'jspdf';
 import { Analytics } from '@vercel/analytics/react';
 import html2canvas from 'html2canvas';
@@ -110,20 +111,6 @@ interface KnowledgeBaseEntry {
     instructions?: string;
     fullText?: string; // Added for deep content viewing
     tags?: string[];
-}
-
-interface VaultDocument {
-    id: string;
-    name: string;
-    type: string;
-    date: string;
-    summary: string;
-    extractedText: string;
-    fileType: string;
-    size: number;
-    uploadedAt: string;
-    cloudUrl?: string;
-    isPublic?: boolean; 
 }
 
 interface ChatMessage {
@@ -242,64 +229,50 @@ const resizeImage = (base64Str: string, maxWidth = 800): Promise<string> => {
     });
 }
 
-// --- INDEXED DB HELPERS (Local Fallback) ---
-const DB_NAME = 'RecoveryHubVault';
-const STORE_NAME = 'documents';
-const DB_VERSION = 1;
-
-const openVaultDB = (): Promise<IDBDatabase> => {
-    return new Promise((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME, DB_VERSION);
-        request.onerror = () => reject(request.error);
-        request.onsuccess = () => resolve(request.result);
-        request.onupgradeneeded = (event) => {
-            const db = (event.target as IDBOpenDBRequest).result;
-            if (!db.objectStoreNames.contains(STORE_NAME)) {
-                db.createObjectStore(STORE_NAME, { keyPath: 'id' });
-            }
-        };
-    });
-};
-
-const saveFileToLocalVault = async (doc: VaultDocument, fileBlob: Blob) => {
-    const db = await openVaultDB();
-    return new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        store.put({ ...doc, blob: fileBlob });
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-    });
-};
-
-const getFilesFromLocalVault = async (): Promise<VaultDocument[]> => {
-    const db = await openVaultDB();
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const store = tx.objectStore(STORE_NAME);
-        const request = store.getAll();
-        request.onsuccess = () => {
-             const docs = request.result.map(({ blob, fileBlob, ...rest }) => rest);
-             resolve(docs);
-        };
-        request.onerror = () => reject(request.error);
-    });
-};
-
-const deleteFileFromLocalVault = async (id: string) => {
-    const db = await openVaultDB();
-    return new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        store.delete(id);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-    });
-};
-
-
 // --- AI CLIENT ---
 const ai = createAIClient(auth);
+let cloudCaseUid: string | null = null;
+const caseUser = () => auth.currentUser && !auth.currentUser.isAnonymous &&
+    auth.currentUser.uid === cloudCaseUid && localStorage.getItem(caseOwnerKey) === cloudCaseUid ? auth.currentUser : null;
+
+async function saveOriginal(file: File, type: string) {
+    const uploadedAt = new Date().toISOString();
+    const doc: VaultDocument = {
+        id: crypto.randomUUID(), name: file.name, type, date: uploadedAt.slice(0, 10),
+        summary: '', extractedText: '', fileType: file.type, size: file.size, uploadedAt, isPublic: false,
+    };
+    await saveFileToLocalVault(doc, file);
+    return doc;
+}
+
+async function analyzeOriginal(file: File, original: VaultDocument, timeline = false) {
+    const prompt = timeline
+        ? 'Analyze this legal document. Return JSON with mainDoc containing type, filing date (YYYY-MM-DD), summary and extractedText, and timelineEvents containing the date, description and type of each dated event mentioned in the text.'
+        : 'Analyze this case document. Return a JSON object with type, date (filing date, YYYY-MM-DD), summary (two sentences), and extractedText (full text).';
+    const result = await ai.models.generateContent({
+        model: "gemini-2.5-pro",
+        contents: [{ inlineData: { mimeType: file.type, data: await fileToBase64(file) } }, { text: prompt }],
+        config: { responseMimeType: "application/json" }
+    });
+    const analysis = JSON.parse(result.text || '');
+    const details = timeline ? analysis.mainDoc : analysis;
+    if (!details || typeof details.summary !== 'string' || !details.summary.trim()) throw new Error('Missing document analysis.');
+    const changes = {
+        type: typeof details.type === 'string' && details.type || original.type,
+        date: typeof details.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(details.date) ? details.date : original.date,
+        summary: details.summary,
+        extractedText: typeof details.extractedText === 'string' ? details.extractedText : '',
+    };
+    await updateVaultDocument(original.id, changes);
+    return { document: { ...original, ...changes }, events: Array.isArray(analysis.timelineEvents) ? analysis.timelineEvents : [] };
+}
+
+function syncVaultMetadata(document: VaultDocument, uid?: string) {
+    if (uid && uid === caseUser()?.uid) {
+        void setDoc(doc(db, `users/${uid}/documents`, document.id), document)
+            .catch(error => console.warn('Document metadata sync failed', error));
+    }
+}
 
 // --- COMPONENTS ---
 
@@ -1234,72 +1207,54 @@ const MyChecklist: React.FC<{ items: ActionItem[]; setItems: React.Dispatch<Reac
 
 const DocumentVault: React.FC = () => {
     // ... (unchanged)
+    const [useAnalysis, setUseAnalysis] = useState(true);
     const [files, setFiles] = useState<VaultDocument[]>([]);
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [analysisStatus, setAnalysisStatus] = useState('');
 
     useEffect(() => {
-        getFilesFromLocalVault().then(setFiles);
-        if (auth.currentUser) {
-            const q = query(collection(db, `users/${auth.currentUser.uid}/documents`));
-            getDocs(q).then(snap => {
-                const cloudDocs = snap.docs.map(d => d.data() as VaultDocument);
-                if (cloudDocs.length > 0) setFiles(cloudDocs);
+        let active = true;
+        const merge = (docs: VaultDocument[], preferLocal: boolean) => {
+            if (active) setFiles(current => {
+                const combined = preferLocal ? [...current, ...docs] : [...docs, ...current];
+                return Array.from(new Map(combined.map(doc => [doc.id, doc])).values());
             });
+        };
+        getFilesFromLocalVault().then(docs => merge(docs, true)).catch(() => setAnalysisStatus('Could not open your vault. Reload to try again.'));
+        const uid = caseUser()?.uid;
+        if (uid) {
+            getDocs(collection(db, `users/${uid}/documents`)).then(snap =>
+                merge(snap.docs.map(d => d.data() as VaultDocument), false)
+            ).catch(error => console.warn('Cloud documents unavailable', error));
         }
+        return () => { active = false; };
     }, []);
 
     const analyzeAndSaveDocument = async (file: File) => {
+        const uid = caseUser()?.uid;
         setIsAnalyzing(true);
-        setAnalysisStatus(`Analyzing ${file.name}...`);
+        setAnalysisStatus(`Saving ${file.name}...`);
         try {
-            const base64 = await fileToBase64(file);
-            const prompt = `
-            Analyze this document image/PDF for an international child abduction case. 
-            Extract:
-            1. "type": What is it? (e.g., Court Order, Police Report).
-            2. "date": The specific date written ON the document (YYYY-MM-DD). 
-            3. "summary": A 2-sentence summary.
-            4. "extractedText": The full text content.
-            Return JSON.
-            `;
-
-            const result = await ai.models.generateContent({
-                model: "gemini-2.5-pro",
-                contents: [
-                    { inlineData: { mimeType: file.type, data: base64 } },
-                    { text: prompt }
-                ],
-                config: { responseMimeType: "application/json" }
-            });
-
-            const text = result.text;
-            const analysis = text ? JSON.parse(text) : {};
-            
-            const docData: VaultDocument = {
-                id: Date.now().toString(),
-                name: file.name,
-                type: analysis.type || 'Uncategorized',
-                date: analysis.date || new Date().toISOString().split('T')[0],
-                summary: analysis.summary || 'No summary available',
-                extractedText: analysis.extractedText || '',
-                fileType: file.type,
-                size: file.size,
-                uploadedAt: new Date().toISOString(),
-                isPublic: false // Default to private
-            };
-
-            if (auth.currentUser) {
-                await setDoc(doc(db, `users/${auth.currentUser.uid}/documents`, docData.id), docData);
+            let document = await saveOriginal(file, 'Uncategorized');
+            const id = document.id;
+            syncVaultMetadata(document, uid);
+            setFiles(prev => [...prev.filter(f => f.id !== id), document]);
+            if (!useAnalysis) {
+                setAnalysisStatus('Original saved.');
+                return;
             }
-            await saveFileToLocalVault(docData, file);
-            setFiles(prev => [...prev, docData]);
-            setAnalysisStatus('Done!');
-            setTimeout(() => setAnalysisStatus(''), 2000);
-
-        } catch (e) {
-            console.error(e);
-            alert("Analysis failed. Please try again.");
+            setAnalysisStatus('Original saved. Analyzing document...');
+            try {
+                document = (await analyzeOriginal(file, document)).document;
+                syncVaultMetadata(document, uid);
+                setFiles(prev => prev.map(f => f.id === id ? document : f));
+                setAnalysisStatus('Original and analysis saved.');
+            } catch {
+                setAnalysisStatus('Original saved. Document analysis is unavailable.');
+            }
+        } catch (error) {
+            console.error(error);
+            setAnalysisStatus(`Could not save ${file.name}. Check available browser storage and try again.`);
         } finally {
             setIsAnalyzing(false);
         }
@@ -1309,8 +1264,9 @@ const DocumentVault: React.FC = () => {
         if(confirm("Are you sure you want to delete this document? This cannot be undone.")) {
             try {
                 await deleteFileFromLocalVault(id);
-                if (auth.currentUser) {
-                    await deleteDoc(doc(db, `users/${auth.currentUser.uid}/documents`, id));
+                const uid = caseUser()?.uid;
+                if (uid) {
+                    await deleteDoc(doc(db, `users/${uid}/documents`, id));
                 }
                 setFiles(files.filter(f => f.id !== id));
             } catch(e) {
@@ -1330,11 +1286,17 @@ const DocumentVault: React.FC = () => {
                     type="file" 
                     id="vault-upload" 
                     style={{ display: 'none' }} 
-                    onChange={(e) => e.target.files?.[0] && analyzeAndSaveDocument(e.target.files[0])} 
+                    disabled={isAnalyzing}
+                    onChange={e => {
+                        const file = e.currentTarget.files?.[0];
+                        e.currentTarget.value = '';
+                        if (file) void analyzeAndSaveDocument(file);
+                    }}
                     accept=".pdf,image/*"
                 />
+                <label><input type="checkbox" checked={useAnalysis} onChange={e => setUseAnalysis(e.target.checked)} /> Analyze with AI</label>
                 <label htmlFor="vault-upload" className="button-primary" style={{ display: 'inline-block', cursor: 'pointer' }}>
-                    {isAnalyzing ? 'Analyzing...' : '➕ Upload & Analyze Document'}
+                    {isAnalyzing ? 'Analyzing...' : '➕ Upload Document'}
                 </label>
                 {analysisStatus && <div style={{ marginTop: '0.5rem', fontSize: '0.9rem' }}>{analysisStatus}</div>}
             </div>
@@ -1365,7 +1327,8 @@ const DocumentVault: React.FC = () => {
 
 const CaseJournal: React.FC = () => {
     // ... (unchanged)
-    const [logs, setLogs] = useState<LogEntry[]>([]);
+    const [useAnalysis, setUseAnalysis] = useState(true);
+    const [logs, setLogs] = useState<LogEntry[]>(() => JSON.parse(localStorage.getItem('caseLogs') || '[]'));
     const [newLog, setNewLog] = useState<{ type: string; description: string; people: string }>({ type: 'Phone Call', description: '', people: '' });
     const [isPolishing, setIsPolishing] = useState(false);
     const [timelineItems, setTimelineItems] = useState<any[]>([]);
@@ -1375,14 +1338,10 @@ const CaseJournal: React.FC = () => {
     const [editText, setEditText] = useState('');
 
     useEffect(() => {
-        const saved = localStorage.getItem('caseLogs');
-        if (saved) setLogs(JSON.parse(saved));
-    }, []);
-
-    useEffect(() => {
         localStorage.setItem('caseLogs', JSON.stringify(logs));
-        if (auth.currentUser && logs.length > 0) {
-            setDoc(doc(db, `users/${auth.currentUser.uid}/data/logs`), { items: logs }).catch(() => {});
+        const uid = caseUser()?.uid;
+        if (uid && logs.length > 0) {
+            setDoc(doc(db, `users/${uid}/data/logs`), { items: logs }).catch(() => {});
         }
     }, [logs]);
 
@@ -1393,7 +1352,8 @@ const CaseJournal: React.FC = () => {
                  timelineType: 'doc',
                  dateObj: (d.date || d.uploadedAt) ? new Date(d.date || d.uploadedAt) : new Date()
              }));
-             const logItems = logs.map(l => ({
+             const savedLogs: LogEntry[] = JSON.parse(localStorage.getItem('caseLogs') || '[]');
+             const logItems = savedLogs.map(l => ({
                  ...l,
                  timelineType: 'log',
                  dateObj: new Date(l.date + ' ' + l.time)
@@ -1409,82 +1369,62 @@ const CaseJournal: React.FC = () => {
     }, [logs]);
 
     const handleDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        const files = e.target.files;
-        if (!files || files.length === 0) return;
-        if (files.length > 5) { alert("Maximum 5 files at a time to avoid issues."); return; }
-        if (!confirm(`Upload ${files.length} file(s) and map to timeline? OK = Yes, Cancel = No`)) return;
+        const files = Array.from(e.currentTarget.files || []);
+        e.currentTarget.value = '';
+        if (!files.length) return;
+        if (files.length > 5) { alert("Choose up to five files at a time."); return; }
+        if (!confirm(`Upload ${files.length} file(s) and map to timeline?`)) return;
 
+        const uid = caseUser()?.uid;
         setAnalyzingDoc(true);
         let totalEvents = 0;
-
-        for (let fi = 0; fi < files.length; fi++) {
-            const file = files[fi];
-            try {
-                 const base64 = await fileToBase64(file);
-                 const prompt = `
-                 Analyze this legal document. It may describe a HISTORY of events.
-
-                 Return a JSON object with two parts:
-                 1. "mainDoc": { "type": "Doc Type", "date": "Filing Date", "summary": "Overall summary" }
-                 2. "timelineEvents": An ARRAY of specific events mentioned in the text.
-                    Example: [ { "date": "2023-01-01", "description": "Hearing occurred", "type": "Court" } ]
-
-                 If only one event, just put it in the array.
-                 `;
-
-                 const result = await ai.models.generateContent({
-                    model: "gemini-2.5-pro",
-                    contents: [
-                        { inlineData: { mimeType: file.type, data: base64 } },
-                        { text: prompt }
-                    ],
-                    config: { responseMimeType: "application/json" }
-                 });
-                 const text = result.text;
-                 const analysis = text ? JSON.parse(text) : {};
-
-                 const vaultDoc: VaultDocument = {
-                    id: (Date.now() + fi).toString(),
-                    name: file.name,
-                    type: analysis.mainDoc?.type || 'Evidence',
-                    date: analysis.mainDoc?.date || new Date().toISOString().split('T')[0],
-                    summary: analysis.mainDoc?.summary || 'Uploaded to timeline',
-                    extractedText: '',
-                    fileType: file.type,
-                    size: file.size,
-                    uploadedAt: new Date().toISOString(),
-                    isPublic: false
-                };
-
-                if (auth.currentUser) {
-                    await setDoc(doc(db, `users/${auth.currentUser.uid}/documents`, vaultDoc.id), vaultDoc);
-                }
-                await saveFileToLocalVault(vaultDoc, file);
-
-                if (analysis.timelineEvents && Array.isArray(analysis.timelineEvents)) {
-                    const newLogs: LogEntry[] = analysis.timelineEvents.map((evt: any, i: number) => ({
-                        id: (Date.now() + fi * 100 + i).toString(),
-                        date: evt.date,
-                        time: "09:00",
-                        type: evt.type || "Other",
-                        description: evt.description + ` (Source: ${file.name})`,
-                        peopleInvolved: "",
-                        createdAt: new Date().toISOString(),
-                        isPublic: false,
-                        sourceDocId: vaultDoc.id
-                    }));
-                    setLogs(prev => [...newLogs, ...prev]);
-                    totalEvents += newLogs.length;
-                }
-            } catch (err) {
-                console.error(`Failed to process ${file.name}:`, err);
+        let unanalyzed = 0;
+        const failed: string[] = [];
+        const saved: { file: File; document: VaultDocument }[] = [];
+        try {
+            // Commit every original before the first network request in this batch.
+            for (const file of files) {
+                try {
+                    const document = await saveOriginal(file, 'Evidence');
+                    saved.push({ file, document });
+                    syncVaultMetadata(document, uid);
+                } catch { failed.push(file.name); }
             }
+            fetchTimeline();
+            for (const upload of saved) {
+                let document = upload.document;
+                if (!useAnalysis) continue;
+                try {
+                    const result = await analyzeOriginal(upload.file, document, true);
+                    document = result.document;
+                    syncVaultMetadata(document, uid);
+                    const newLogs: LogEntry[] = result.events
+                        .filter((evt: any) => evt && typeof evt.date === 'string' && typeof evt.description === 'string')
+                        .map((evt: any) => ({
+                            id: crypto.randomUUID(), date: evt.date, time: '',
+                            type: typeof evt.type === 'string' ? evt.type : 'Other',
+                            description: evt.description + ` (Source: ${upload.file.name})`,
+                            peopleInvolved: '', createdAt: new Date().toISOString(),
+                            isPublic: false, sourceDocId: document.id,
+                        }));
+                    if (newLogs.length) {
+                        const existing: LogEntry[] = JSON.parse(localStorage.getItem('caseLogs') || '[]');
+                        const next = [...newLogs, ...existing];
+                        localStorage.setItem('caseLogs', JSON.stringify(next));
+                        setLogs(next);
+                        totalEvents += newLogs.length;
+                    }
+                } catch { unanalyzed++; }
+            }
+            alert([
+                `Saved ${saved.length} of ${files.length} file(s). Added ${totalEvents} timeline event(s).`,
+                unanalyzed ? `Analysis unavailable for ${unanalyzed} saved file(s).` : '',
+                failed.length ? `Could not save: ${failed.join(', ')}. Check available storage and try again.` : '',
+            ].filter(Boolean).join('\n'));
+            fetchTimeline();
+        } finally {
+            setAnalyzingDoc(false);
         }
-
-        alert(`Processed ${files.length} file(s). Found ${totalEvents} timeline events.`);
-        fetchTimeline();
-        setAnalyzingDoc(false);
-        e.target.value = '';
     };
 
     const addLog = () => {
@@ -1515,20 +1455,10 @@ const CaseJournal: React.FC = () => {
 
     const saveEdit = async (id: string, isDoc: boolean) => {
         if (isDoc) {
-            // Update doc summary in IndexedDB
             try {
-                const vaultDb = await openVaultDB();
-                const tx = vaultDb.transaction(STORE_NAME, 'readwrite');
-                const store = tx.objectStore(STORE_NAME);
-                const req = store.get(id);
-                req.onsuccess = () => {
-                    if (req.result) {
-                        req.result.summary = editText;
-                        store.put(req.result);
-                    }
-                };
-                tx.oncomplete = () => fetchTimeline();
-            } catch {}
+                await updateVaultDocument(id, { summary: editText });
+                fetchTimeline();
+            } catch { alert('Could not save this edit. Please try again.'); return; }
         } else {
             setLogs(logs.map(l => l.id === id ? { ...l, description: editText } : l));
         }
@@ -1538,22 +1468,20 @@ const CaseJournal: React.FC = () => {
 
     const deleteVaultDoc = async (id: string) => {
         if (!confirm('Delete this document from the timeline?')) return;
-        await deleteFileFromLocalVault(id);
-        fetchTimeline();
+        try {
+            await deleteFileFromLocalVault(id);
+            fetchTimeline();
+            const uid = caseUser()?.uid;
+            if (uid) await deleteDoc(doc(db, `users/${uid}/documents`, id));
+        } catch { alert('Document deletion could not be completed. Please try again.'); }
     };
 
     const togglePublic = async (id: string, isDoc: boolean, currentVal: boolean) => {
         if (isDoc) {
-             const db = await openVaultDB();
-             const tx = db.transaction(STORE_NAME, 'readwrite');
-             const store = tx.objectStore(STORE_NAME);
-             const req = store.get(id);
-             req.onsuccess = () => {
-                 const data = req.result;
-                 data.isPublic = !currentVal;
-                 store.put(data);
-                 fetchTimeline(); 
-             };
+            try {
+                await updateVaultDocument(id, { isPublic: !currentVal });
+                fetchTimeline();
+            } catch { alert('Could not update the document. Please try again.'); }
         } else {
             setLogs(logs.map(l => l.id === id ? { ...l, isPublic: !currentVal } : l));
         }
@@ -1666,7 +1594,8 @@ const CaseJournal: React.FC = () => {
                         </button>
                         
                         <div style={{ position: 'relative' }}>
-                            <input type="file" id="timeline-upload" style={{display:'none'}} onChange={handleDocUpload} accept=".pdf,image/*" multiple />
+                            <input type="file" id="timeline-upload" disabled={analyzingDoc} style={{display:'none'}} onChange={handleDocUpload} accept=".pdf,image/*" multiple />
+                            <label><input type="checkbox" checked={useAnalysis} onChange={e => setUseAnalysis(e.target.checked)} /> Find timeline events with AI</label>
                             <label htmlFor="timeline-upload" className="button-secondary" style={{ cursor: 'pointer', fontSize: '0.85rem', position: 'relative', zIndex: 20 }}>
                                 {analyzingDoc ? 'Analyzing Documents...' : '➕ Upload Docs (up to 5)'}
                             </label>
@@ -4353,8 +4282,9 @@ const ExpensesTracker: React.FC = () => {
 
     useEffect(() => {
         localStorage.setItem('caseExpenses', JSON.stringify(expenses));
-        if (auth.currentUser && expenses.length > 0) {
-            setDoc(doc(db, `users/${auth.currentUser.uid}/data/expenses`), { items: expenses }).catch(() => {});
+        const uid = caseUser()?.uid;
+        if (uid && expenses.length > 0) {
+            setDoc(doc(db, `users/${uid}/data/expenses`), { items: expenses }).catch(() => {});
         }
     }, [expenses]);
 
@@ -4547,6 +4477,10 @@ interface LiveGuideProps {
 
 const LiveGuide: React.FC<LiveGuideProps> = ({ profile, items, onAddTask, onNavigate }) => {
     const [connected, setConnected] = useState(false);
+    const [connecting, setConnecting] = useState(false);
+    const attemptRef = useRef<symbol | null>(null);
+    const frameRef = useRef<number | undefined>(undefined);
+    const setupTimer = useRef<number | undefined>(undefined);
     const [muted, setMuted] = useState(false);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const [logs, setLogs] = useState<string[]>([]);
@@ -4564,14 +4498,36 @@ const LiveGuide: React.FC<LiveGuideProps> = ({ profile, items, onAddTask, onNavi
 
     useEffect(() => { mutedRef.current = muted; }, [muted]);
 
-    useEffect(() => {
-        return () => {
-            websocketRef.current?.close();
-            streamRef.current?.getTracks().forEach(t => t.stop());
-            if (inputCtxRef.current?.state !== 'closed') inputCtxRef.current?.close();
-            if (outputCtxRef.current?.state !== 'closed') outputCtxRef.current?.close();
-        };
-    }, []);
+    const releaseSession = () => {
+        attemptRef.current = null;
+        window.clearTimeout(setupTimer.current);
+        if (frameRef.current !== undefined) cancelAnimationFrame(frameRef.current);
+        const ws = websocketRef.current;
+        websocketRef.current = null;
+        if (ws) {
+            ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+            ws.close();
+        }
+        streamRef.current?.getTracks().forEach(track => track.stop());
+        streamRef.current = null;
+        sourcesRef.current.forEach(source => { try { source.stop(); } catch {} });
+        sourcesRef.current.clear();
+        for (const ctx of [inputCtxRef.current, outputCtxRef.current]) {
+            if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => {});
+        }
+        inputCtxRef.current = outputCtxRef.current = null;
+        outputGainRef.current = analyserRef.current = null;
+        nextStartRef.current = 0;
+    };
+
+    useEffect(() => () => releaseSession(), []);
+
+    const disconnect = () => {
+        releaseSession();
+        setConnected(false);
+        setConnecting(false);
+        setMuted(false);
+    };
 
     const logAction = (icon: string, text: string) => {
         setActionLog(prev => [{ icon, text }, ...prev].slice(0, 20));
@@ -4659,8 +4615,20 @@ const LiveGuide: React.FC<LiveGuideProps> = ({ profile, items, onAddTask, onNavi
     };
 
     const connect = async () => {
+        if (attemptRef.current) return;
+        const attempt = Symbol();
+        attemptRef.current = attempt;
+        setConnecting(true);
+        const end = (message: string) => {
+            if (attemptRef.current !== attempt) return;
+            disconnect();
+            setLogs(prev => [...prev, message]);
+        };
         try {
-            streamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (attemptRef.current !== attempt) { stream.getTracks().forEach(track => track.stop()); return; }
+            streamRef.current = stream;
+            setupTimer.current = window.setTimeout(() => end('Voice connection timed out. Please try again.'), 30000);
 
             // Dual AudioContext: 16kHz in, 24kHz out
             inputCtxRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
@@ -4680,7 +4648,10 @@ const LiveGuide: React.FC<LiveGuideProps> = ({ profile, items, onAddTask, onNavi
             drawVisualizer(inputAnalyser);
 
             const liveCredential = await ai.liveToken();
+            if (attemptRef.current !== attempt) return;
+            let setupComplete = false;
             const ws = new WebSocket(`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained?access_token=${encodeURIComponent(liveCredential.token)}`);
+            ws.binaryType = 'arraybuffer';
             websocketRef.current = ws;
 
             // Build system instruction with case context
@@ -4715,9 +4686,6 @@ BEHAVIOR:
 - If they're emotional, acknowledge it briefly, then guide them to the next concrete step.`;
 
             ws.onopen = () => {
-                setConnected(true);
-                setLogs(prev => [...prev, "Connected. Tell me what's going on."]);
-
                 // Setup with tools and system instruction
                 ws.send(JSON.stringify({
                     setup: {
@@ -4735,74 +4703,65 @@ BEHAVIOR:
             };
 
             ws.onmessage = async (event) => {
-                // Handle text/JSON messages (tool calls come as JSON)
-                if (typeof event.data === 'string') {
-                    try {
-                        const msg = JSON.parse(event.data);
+                try {
+                    const envelope = event.data instanceof Blob ? await event.data.text()
+                        : event.data instanceof ArrayBuffer ? new TextDecoder().decode(event.data) : event.data;
+                    if (attemptRef.current !== attempt) return;
+                    const msg = JSON.parse(envelope);
+                    if (msg.setupComplete) {
+                        window.clearTimeout(setupTimer.current);
+                        setupComplete = true;
+                        setConnecting(false);
+                        setConnected(true);
+                        setLogs(prev => [...prev, "Connected. Tell me what's going on."]);
+                    }
+                    if (msg.error) { end('The voice service could not start this session. Please try again.'); return; }
 
-                        // Handle tool calls
-                        if (msg.toolCall) {
-                            const responses: any[] = [];
-                            for (const fc of (msg.toolCall.functionCalls || [])) {
-                                const result = handleToolCall(fc);
-                                responses.push({ id: fc.id, name: fc.name, response: { output: result } });
-                            }
-                            // Send tool responses back
-                            ws.send(JSON.stringify({ tool_response: { function_responses: responses } }));
+                    // Handle tool calls
+                    if (msg.toolCall) {
+                        const responses: any[] = [];
+                        for (const fc of (msg.toolCall.functionCalls || [])) {
+                            const result = handleToolCall(fc);
+                            responses.push({ id: fc.id, name: fc.name, response: { output: result } });
                         }
+                        // Send tool responses back
+                        ws.send(JSON.stringify({ tool_response: { function_responses: responses } }));
+                    }
 
-                        // Handle audio in JSON envelope
-                        const audioPart = msg.serverContent?.modelTurn?.parts?.find((p: any) => p.inlineData?.data);
-                        if (audioPart && outputCtxRef.current && outputGainRef.current) {
-                            const audioBytes = decode(audioPart.inlineData.data);
-                            const audioBuffer = await decodeAudioData(audioBytes, outputCtxRef.current, 24000, 1);
-                            const bufferSource = outputCtxRef.current.createBufferSource();
-                            bufferSource.buffer = audioBuffer;
-                            bufferSource.connect(outputGainRef.current);
-                            bufferSource.addEventListener('ended', () => sourcesRef.current.delete(bufferSource));
-                            nextStartRef.current = Math.max(nextStartRef.current, outputCtxRef.current.currentTime);
-                            bufferSource.start(nextStartRef.current);
-                            nextStartRef.current += audioBuffer.duration;
-                            sourcesRef.current.add(bufferSource);
-                        }
+                    // Handle audio in JSON envelope
+                    const audioPart = msg.serverContent?.modelTurn?.parts?.find((p: any) => p.inlineData?.data);
+                    if (audioPart && outputCtxRef.current && outputGainRef.current) {
+                        const audioBytes = decode(audioPart.inlineData.data);
+                        const audioBuffer = await decodeAudioData(audioBytes, outputCtxRef.current, 24000, 1);
+                        if (attemptRef.current !== attempt || !outputCtxRef.current || !outputGainRef.current) return;
+                        const bufferSource = outputCtxRef.current.createBufferSource();
+                        bufferSource.buffer = audioBuffer;
+                        bufferSource.connect(outputGainRef.current);
+                        bufferSource.addEventListener('ended', () => sourcesRef.current.delete(bufferSource));
+                        nextStartRef.current = Math.max(nextStartRef.current, outputCtxRef.current.currentTime);
+                        bufferSource.start(nextStartRef.current);
+                        nextStartRef.current += audioBuffer.duration;
+                        sourcesRef.current.add(bufferSource);
+                    }
 
-                        // Handle interruption
-                        if (msg.serverContent?.interrupted) {
-                            sourcesRef.current.forEach(s => { try { s.stop(); } catch {} });
-                            sourcesRef.current.clear();
-                            nextStartRef.current = 0;
-                        }
-                    } catch {}
-                }
-
-                // Handle raw binary audio (some responses come as Blob)
-                if (event.data instanceof Blob) {
-                    try {
-                        const arrayBuffer = await event.data.arrayBuffer();
-                        if (outputCtxRef.current && outputGainRef.current) {
-                            const audioBuffer = await decodeAudioData(new Uint8Array(arrayBuffer), outputCtxRef.current, 24000, 1);
-                            const bufferSource = outputCtxRef.current.createBufferSource();
-                            bufferSource.buffer = audioBuffer;
-                            bufferSource.connect(outputGainRef.current);
-                            bufferSource.addEventListener('ended', () => sourcesRef.current.delete(bufferSource));
-                            nextStartRef.current = Math.max(nextStartRef.current, outputCtxRef.current.currentTime);
-                            bufferSource.start(nextStartRef.current);
-                            nextStartRef.current += audioBuffer.duration;
-                            sourcesRef.current.add(bufferSource);
-                        }
-                    } catch {}
-                }
+                    // Handle interruption
+                    if (msg.serverContent?.interrupted) {
+                        sourcesRef.current.forEach(s => { try { s.stop(); } catch {} });
+                        sourcesRef.current.clear();
+                        nextStartRef.current = 0;
+                    }
+                } catch (error) { console.warn('Could not read a voice response', error); }
             };
 
-            ws.onerror = () => setLogs(prev => [...prev, "Connection error."]);
-            ws.onclose = () => { setConnected(false); setLogs(prev => [...prev, "Session ended."]); };
+            ws.onerror = () => end('Voice connection failed. Please try again.');
+            ws.onclose = () => end(setupComplete ? 'Session ended.' : 'The voice service could not start this session. Please try again.');
 
             // Mic capture: PCM 16-bit → base64 → WebSocket
             const scriptProcessor = inputCtxRef.current.createScriptProcessor(4096, 1, 1);
             const micSource = inputCtxRef.current.createMediaStreamSource(streamRef.current);
 
             scriptProcessor.onaudioprocess = (e) => {
-                if (mutedRef.current) return;
+                if (!setupComplete || attemptRef.current !== attempt || mutedRef.current) return;
                 if (ws.readyState !== WebSocket.OPEN) return;
                 const input = e.inputBuffer.getChannelData(0);
                 const pcm = new Int16Array(input.length);
@@ -4815,21 +4774,12 @@ BEHAVIOR:
             micSource.connect(scriptProcessor);
             scriptProcessor.connect(inputCtxRef.current.destination);
 
-        } catch (e) {
-            console.error(e);
-            setLogs(prev => [...prev, "Failed to connect. Check microphone permissions."]);
+        } catch (error) {
+            console.error(error);
+            end(error instanceof DOMException && error.name === 'NotAllowedError'
+                ? 'Microphone access was denied. Allow microphone access and try again.'
+                : 'Could not start the voice session. Check your connection and try again.');
         }
-    };
-
-    const disconnect = () => {
-        websocketRef.current?.close();
-        streamRef.current?.getTracks().forEach(t => t.stop());
-        sourcesRef.current.forEach(s => { try { s.stop(); } catch {} });
-        sourcesRef.current.clear();
-        if (inputCtxRef.current?.state !== 'closed') inputCtxRef.current?.close();
-        if (outputCtxRef.current?.state !== 'closed') outputCtxRef.current?.close();
-        setConnected(false);
-        nextStartRef.current = 0;
     };
 
     const drawVisualizer = (analyser: AnalyserNode) => {
@@ -4840,13 +4790,13 @@ BEHAVIOR:
         const dataArray = new Uint8Array(bufferLength);
 
         const draw = () => {
-            requestAnimationFrame(draw);
+            frameRef.current = requestAnimationFrame(draw);
             analyser.getByteTimeDomainData(dataArray);
             if (!ctx) return;
             ctx.fillStyle = '#f0f2f8';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
             ctx.lineWidth = 2;
-            ctx.strokeStyle = connected ? '#1e3a5f' : '#a0aec0';
+            ctx.strokeStyle = websocketRef.current?.readyState === WebSocket.OPEN ? '#1e3a5f' : '#a0aec0';
             ctx.beginPath();
             const sliceWidth = canvas.width / bufferLength;
             let x = 0;
@@ -4870,12 +4820,14 @@ BEHAVIOR:
             <canvas ref={canvasRef} className="audio-visualizer" width="600" height="80" style={{ borderRadius: '12px', border: '1px solid var(--border-default)' }}></canvas>
 
             <div style={{ display: 'flex', gap: '0.75rem', marginTop: '1rem', flexWrap: 'wrap' }}>
-                {!connected ? (
+                {connecting ? (
+                    <button className="button-secondary" onClick={disconnect} style={{ flex: 1 }}>Connecting… Cancel</button>
+                ) : !connected ? (
                     <button className="button-primary" onClick={connect} style={{ flex: 1 }}>🎙️ Start Voice Session</button>
                 ) : (
                     <>
                         <button className={muted ? 'button-primary' : 'button-secondary'} onClick={() => setMuted(!muted)} style={{ minWidth: '120px' }}>
-                            {muted ? '🔇 Unmute' : '🎤 Muted'}
+                            {muted ? '🔇 Unmute' : '🎤 Mute'}
                         </button>
                         <button className="button-secondary" onClick={disconnect} style={{ minWidth: '100px' }}>⏹ End</button>
                     </>
@@ -5206,7 +5158,7 @@ const CaseSettings: React.FC<{ profile: CaseProfile, setProfile: (p: CaseProfile
         pdf.setFontSize(14); pdf.setFont("helvetica", "bold");
         pdf.text("KEY CONTACTS", 10, y); y += 8;
         pdf.setFontSize(9); pdf.setFont("helvetica", "normal");
-        const savedContacts = localStorage.getItem('recoveryHubContacts');
+        const savedContacts = localStorage.getItem('caseContacts') || localStorage.getItem('recoveryHubContacts');
         if (savedContacts) {
             const contactsList: ContactEntry[] = JSON.parse(savedContacts);
             contactsList.forEach(c => {
@@ -5221,26 +5173,6 @@ const CaseSettings: React.FC<{ profile: CaseProfile, setProfile: (p: CaseProfile
         } else { pdf.text("No contacts saved.", 10, y); y += 5; }
 
         pdf.save(`${profile.childName}_Full_Case_File.pdf`);
-    };
-
-    const clearData = async () => {
-        if (!confirm("Are you sure you want to wipe all local data? This cannot be undone.")) return;
-
-        try {
-            const db = await openVaultDB();
-            await new Promise<void>((resolve, reject) => {
-                const tx = db.transaction(STORE_NAME, 'readwrite');
-                tx.objectStore(STORE_NAME).clear();
-                tx.oncomplete = () => { db.close(); resolve(); };
-                tx.onerror = () => { db.close(); reject(tx.error); };
-                tx.onabort = () => { db.close(); reject(tx.error); };
-            });
-            localStorage.clear();
-            window.location.reload();
-        } catch (error) {
-            console.error('Local data wipe failed', error);
-            alert('Recovery Hub could not wipe all local data. Close any other Hub tabs and try again.');
-        }
     };
 
     return (
@@ -5288,112 +5220,27 @@ const CaseSettings: React.FC<{ profile: CaseProfile, setProfile: (p: CaseProfile
                 </div>
             </div>
 
-            <h3>Data Management</h3>
-            <div style={{ padding: '1.25rem', backgroundColor: 'var(--surface-raised)', borderRadius: '8px', border: '1px solid var(--border-subtle)', marginBottom: '1rem' }}>
-                <h4 style={{ marginTop: 0 }}>📦 Backup & Restore</h4>
-                <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>Download everything — case profile, action plan, timeline, expenses, contacts, and uploaded documents — as a single backup file.</p>
-                <div style={{ display: 'flex', gap: '0.75rem', marginTop: '1rem', flexWrap: 'wrap' }}>
-                    <button className="button-primary" onClick={async () => {
-                        try {
-                            const localData: Record<string, any> = {};
-                            for (let i = 0; i < localStorage.length; i++) {
-                                const key = localStorage.key(i);
-                                if (key) {
-                                    try { localData[key] = JSON.parse(localStorage.getItem(key)!); }
-                                    catch { localData[key] = localStorage.getItem(key); }
-                                }
-                            }
-                            let vaultMetadata: VaultDocument[] = [];
-                            try { vaultMetadata = await getFilesFromLocalVault(); } catch {}
-                            const vaultFiles: { id: string; name: string; dataUrl: string }[] = [];
-                            try {
-                                const idb = await openVaultDB();
-                                const tx = idb.transaction(STORE_NAME, 'readonly');
-                                const store = tx.objectStore(STORE_NAME);
-                                const allReq = store.getAll();
-                                await new Promise<void>((resolve, reject) => {
-                                    allReq.onsuccess = () => {
-                                        const records = allReq.result;
-                                        let pending = records.filter((r: any) => r.blob || r.fileBlob).length;
-                                        if (pending === 0) { resolve(); return; }
-                                        records.forEach((rec: any) => {
-                                            const storedBlob = rec.blob || rec.fileBlob;
-                                            if (storedBlob) {
-                                                const reader = new FileReader();
-                                                reader.onload = () => { vaultFiles.push({ id: rec.id, name: rec.name, dataUrl: reader.result as string }); pending--; if (pending === 0) resolve(); };
-                                                reader.readAsDataURL(storedBlob);
-                                            }
-                                        });
-                                    };
-                                    allReq.onerror = () => reject(allReq.error);
-                                });
-                            } catch {}
-                            const exportData = { version: '0.2.0', exportDate: new Date().toISOString(), localStorage: localData, vaultMetadata, vaultFiles };
-                            const blob = new Blob([JSON.stringify(exportData)], { type: 'application/json' });
-                            const url = URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = `RecoveryHub_Backup_${new Date().toISOString().split('T')[0]}.json`;
-                            a.click();
-                            URL.revokeObjectURL(url);
-                            alert('Backup downloaded! Save this file somewhere safe.');
-                        } catch (err) { console.error(err); alert('Export failed. Try again.'); }
-                    }}>⬇️ Download Full Backup (JSON)</button>
-                    <div>
-                        <input type="file" id="settings-import-backup" accept=".json" style={{ display: 'none' }} onChange={async (e) => {
-                            const file = e.target.files?.[0];
-                            if (!file) return;
-                            if (!confirm("This will REPLACE all current data with the backup. Are you sure?")) return;
-                            try {
-                                const text = await file.text();
-                                const data = JSON.parse(text);
-                                if (!data.version || !data.localStorage) { alert('Invalid backup file.'); return; }
-                                Object.entries(data.localStorage).forEach(([key, value]) => {
-                                    localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
-                                });
-                                if (data.vaultFiles && data.vaultFiles.length > 0) {
-                                    const idb = await openVaultDB();
-                                    for (const vf of data.vaultFiles) {
-                                        try {
-                                            const resp = await fetch(vf.dataUrl);
-                                            const blob = await resp.blob();
-                                            const meta = data.vaultMetadata?.find((m: any) => m.id === vf.id) || {};
-                                            const tx = idb.transaction(STORE_NAME, 'readwrite');
-                                            tx.objectStore(STORE_NAME).put({ ...meta, id: vf.id, name: vf.name, blob });
-                                        } catch {}
-                                    }
-                                }
-                                alert('Import complete! Reloading...');
-                                setTimeout(() => window.location.reload(), 500);
-                            } catch (err) { console.error(err); alert('Import failed. The file may be corrupted.'); }
-                        }} />
-                        <label htmlFor="settings-import-backup" className="button-secondary" style={{ cursor: 'pointer', display: 'inline-block' }}>⬆️ Import Backup File</label>
-                    </div>
-                </div>
-                <p style={{ fontSize: '0.8rem', color: 'var(--text-tertiary)', marginTop: '0.75rem' }}>Note: Very large files (40MB+ PDFs) may make the backup file big. The backup includes your actual documents.</p>
-            </div>
+            <DataManagement embedded />
 
-            <div style={{ padding: '1rem', border: '1px solid #ffccbc', backgroundColor: '#fff3e0', borderRadius: '8px' }}>
-                <h4 style={{ color: '#d84315', marginTop: 0 }}>⚠️ Danger Zone</h4>
-                <p>This will permanently delete all case data and uploaded documents stored in this browser.</p>
-                <button className="button-danger" onClick={clearData}>Wipe All Local Data</button>
-            </div>
         </div>
     );
 };
 
 const CampaignSiteBuilder: React.FC<{ profile: CaseProfile }> = ({ profile }) => {
-    // ... (Same state setup as before)
-    const [story, setStory] = useState('');
-    const [photo, setPhoto] = useState<string | null>(null);
+    const draftKey = 'recoveryHubCampaignDraft:' + JSON.stringify([profile.childName, profile.abductionDate]);
+    const [draft] = useState(() => JSON.parse(localStorage.getItem(draftKey) || '{}'));
+    const [story, setStory] = useState<string>(draft.story || '');
+    const [photo, setPhoto] = useState<string | null>(draft.photo || null);
     const [publishedUrl, setPublishedUrl] = useState<string | null>(null);
+    const [publishStatus, setPublishStatus] = useState('');
+    const [needsGoogle, setNeedsGoogle] = useState(false);
     const [loading, setLoading] = useState(false);
     const [drafting, setDrafting] = useState(false);
     const [showPreview, setShowPreview] = useState(false);
-    const [email, setEmail] = useState('');
-    const [phone, setPhone] = useState('');
-    const [missingCaseNumber, setMissingCaseNumber] = useState('');
-    const [links, setLinks] = useState<{label: string, url: string}[]>([]);
+    const [email, setEmail] = useState<string>(draft.email || '');
+    const [phone, setPhone] = useState<string>(draft.phone || '');
+    const [missingCaseNumber, setMissingCaseNumber] = useState<string>(draft.missingCaseNumber || '');
+    const [links, setLinks] = useState<{label: string, url: string}[]>(Array.isArray(draft.links) ? draft.links : []);
     const [newLinkLabel, setNewLinkLabel] = useState('');
     const [newLinkUrl, setNewLinkUrl] = useState('');
 
@@ -5456,17 +5303,35 @@ const CampaignSiteBuilder: React.FC<{ profile: CaseProfile }> = ({ profile }) =>
 
     const publish = async () => {
         setLoading(true);
+        let draftSaved = false;
         try {
-            let uid = auth.currentUser?.uid;
-            let dbWriteSuccess = false;
-
-            if (!uid) {
-                try {
-                    const cred = await signInAnonymously(auth);
-                    uid = cred.user.uid;
-                } catch (authErr: any) { console.warn("Cloud Auth failed", authErr); }
+            localStorage.setItem(draftKey, JSON.stringify({ story, photo, email, phone, missingCaseNumber, links }));
+            draftSaved = true;
+        } catch (error) { console.warn('Could not save campaign draft', error); }
+        const draftMessage = draftSaved ? 'Your draft is saved on this device.' : 'Keep this page open to retain your draft.';
+        setPublishedUrl(null);
+        setPublishStatus('');
+        try {
+            if (!navigator.onLine) { setPublishStatus(`Connect to the internet to publish. ${draftMessage}`); return; }
+            let publisher = auth.currentUser?.isAnonymous ? null : auth.currentUser;
+            let campaignDB = db;
+            if (!publisher) {
+                const guestApp = initializeApp(firebaseConfig, 'recovery-hub-campaign-guest');
+                const guest = initializeAuth(guestApp, { persistence: inMemoryPersistence });
+                if (needsGoogle) {
+                    publisher = (await signInWithPopup(guest, new GoogleAuthProvider(), browserPopupRedirectResolver)).user;
+                } else {
+                    await guest.authStateReady();
+                    try { publisher = guest.currentUser || (await signInAnonymously(guest)).user; }
+                    catch {
+                        setNeedsGoogle(true);
+                        setPublishStatus(`Guest publishing is unavailable. Sign in with Google to publish. ${draftMessage}`);
+                        return;
+                    }
+                }
+                campaignDB = getFirestore(guestApp);
             }
-            
+
             // Collect Public Timeline Items
             const savedLogs = localStorage.getItem('caseLogs');
             let publicTimeline: any[] = [];
@@ -5490,28 +5355,14 @@ const CampaignSiteBuilder: React.FC<{ profile: CaseProfile }> = ({ profile }) =>
                 links,
                 timeline: publicTimeline,
                 createdAt: new Date().toISOString(),
-                ownerUid: uid || 'local_user'
+                ownerUid: publisher.uid
             };
 
-            if (uid) {
-                try {
-                    await setDoc(doc(db, 'campaigns', id), campaignData);
-                    dbWriteSuccess = true;
-                } catch (dbErr) { console.warn("Firestore write failed", dbErr); }
-            }
-
-            localStorage.setItem(`LOCAL_CAMPAIGN_${id}`, JSON.stringify(campaignData));
-            
-            const url = `${window.location.origin}?c=${id}`;
-            setPublishedUrl(url);
-            
-            if (!dbWriteSuccess) {
-                alert("Offline Mode: Campaign saved to your device. The link below will work on THIS DEVICE only.");
-            }
-
+            await setDoc(doc(campaignDB, 'campaigns', id), campaignData);
+            setPublishedUrl(`${window.location.origin}?c=${id}`);
         } catch (e) {
             console.error(e);
-            alert("Failed to publish. Please try again.");
+            setPublishStatus(`Campaign publication could not be confirmed. ${draftMessage} Check your connection and try again.`);
         } finally {
             setLoading(false);
         }
@@ -5591,10 +5442,11 @@ const CampaignSiteBuilder: React.FC<{ profile: CaseProfile }> = ({ profile }) =>
             <div style={{ display: 'flex', gap: '1rem', marginTop: '2rem' }}>
                 <button className="button-secondary" onClick={() => setShowPreview(true)}>Preview Site</button>
                 <button className="button-primary" onClick={publish} disabled={loading}>
-                    {loading ? 'Publishing...' : 'Publish to Web 🚀'}
+                    {loading ? 'Publishing...' : needsGoogle ? 'Sign in with Google to publish' : 'Publish to Web 🚀'}
                 </button>
             </div>
             
+            {publishStatus && <p role="status">{publishStatus}</p>}
             {publishedUrl && (
                 <div style={{ marginTop: '1rem', padding: '1rem', backgroundColor: '#e8f5e9', borderRadius: '8px', border: '1px solid #c8e6c9' }}>
                     <strong>✅ Site is Live!</strong>
@@ -5725,179 +5577,110 @@ const TermsOfService: React.FC = () => (
         <h2>Terms of Service & Disclaimer</h2>
         <p>This application is a support tool for informational and organizational purposes only.</p>
         <p><strong>Not Legal Advice:</strong> The Recovery Hub uses Artificial Intelligence to help organize information and draft documents. It is not a substitute for a qualified attorney. International family law is complex and fact-specific.</p>
-        <p><strong>Data Privacy:</strong> This app is local-first, not local-only. Core case data and uploaded files are stored in your browser by default. AI features send the information or documents you choose to analyze to Google Gemini for processing. If you sign in, some structured records sync to Firebase. Public campaign pages publish the information you choose to include, and usage analytics are enabled. Review Data Management to export or wipe local data.</p>
+        <p><strong>Data Privacy:</strong> This app is local-first, not local-only. Core case data and uploaded files are stored in your browser by default. AI features send the information or documents you choose to analyze to Google Gemini or an AI provider through OpenRouter for processing. If you sign in, some structured records sync to Firebase. Public campaign pages publish the information you choose to include, and usage analytics are enabled. Review Data Management to export or wipe local data.</p>
         <p><strong>Limitation of Liability:</strong> The creators of this tool accept no liability for the outcome of your case. Use this tool at your own risk.</p>
     </div>
 );
 
-const DataManagement: React.FC = () => {
-    const [exporting, setExporting] = useState(false);
-    const [importing, setImporting] = useState(false);
-    const [importStatus, setImportStatus] = useState('');
+const DataManagement: React.FC<{ embedded?: boolean }> = ({ embedded }) => {
+    const [busy, setBusy] = useState<'' | 'export' | 'import' | 'wipe'>('');
+    const [status, setStatus] = useState('');
 
-    const clearData = () => {
-        if (confirm("Are you sure you want to wipe all local data? This cannot be undone.")) {
-            localStorage.clear();
+    const clearData = async () => {
+        if (!confirm("Are you sure you want to wipe all local case data and documents? This cannot be undone.")) return;
+        setBusy('wipe');
+        try {
+            await auth.authStateReady();
+            if (auth.currentUser) await signOut(auth);
+            await replaceCaseData({}, []);
             window.location.reload();
-        }
+        } catch (error) {
+            console.error('Wipe failed', error);
+            setStatus('Could not wipe your data. Close other Hub tabs and try again.');
+        } finally { setBusy(''); }
     };
 
     const handleExport = async () => {
-        setExporting(true);
+        setBusy('export');
+        setStatus('Preparing your backup...');
         try {
-            // Gather all localStorage data
-            const localData: Record<string, any> = {};
-            for (let i = 0; i < localStorage.length; i++) {
-                const key = localStorage.key(i);
-                if (key) {
-                    try { localData[key] = JSON.parse(localStorage.getItem(key)!); }
-                    catch { localData[key] = localStorage.getItem(key); }
-                }
-            }
-
-            // Gather all IndexedDB vault docs (metadata only — files are too large)
-            let vaultMetadata: VaultDocument[] = [];
-            try {
-                vaultMetadata = await getFilesFromLocalVault();
-            } catch (e) { console.error('Could not read vault', e); }
-
-            // Gather actual file blobs from IndexedDB
-            const vaultFiles: { id: string; name: string; dataUrl: string }[] = [];
-            try {
-                const idb = await openVaultDB();
-                const tx = idb.transaction(STORE_NAME, 'readonly');
-                const store = tx.objectStore(STORE_NAME);
-                const allReq = store.getAll();
-                await new Promise<void>((resolve, reject) => {
-                    allReq.onsuccess = () => {
-                        const records = allReq.result;
-                        records.forEach((rec: any) => {
-                            const storedBlob = rec.blob || rec.fileBlob;
-                            if (storedBlob) {
-                                const reader = new FileReader();
-                                reader.onload = () => {
-                                    vaultFiles.push({ id: rec.id, name: rec.name, dataUrl: reader.result as string });
-                                    if (vaultFiles.length === records.filter((r: any) => r.blob || r.fileBlob).length) resolve();
-                                };
-                                reader.readAsDataURL(storedBlob);
-                            }
-                        });
-                        if (records.filter((r: any) => r.blob || r.fileBlob).length === 0) resolve();
-                    };
-                    allReq.onerror = () => reject(allReq.error);
-                });
-            } catch (e) { console.error('Could not export file blobs', e); }
-
-            const exportData = {
-                version: '0.2.0',
-                exportDate: new Date().toISOString(),
-                localStorage: localData,
-                vaultMetadata,
-                vaultFiles
-            };
-
-            const blob = new Blob([JSON.stringify(exportData)], { type: 'application/json' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `RecoveryHub_Backup_${new Date().toISOString().split('T')[0]}.json`;
-            a.click();
-            URL.revokeObjectURL(url);
-            alert('Backup downloaded! Save this file somewhere safe. You can import it on any device.');
-        } catch (err) {
-            console.error(err);
-            alert('Export failed. Try again.');
-        } finally {
-            setExporting(false);
-        }
+            const data = await exportCaseBackup();
+            const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `RecoveryHub_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+            document.body.append(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 30000);
+            setStatus('Backup prepared. Check your browser downloads.');
+        } catch (error) {
+            console.error(error);
+            setStatus('Could not read all case data and documents. Please retry the export.');
+        } finally { setBusy(''); }
     };
 
     const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
+        const file = e.currentTarget.files?.[0];
+        e.currentTarget.value = '';
         if (!file) return;
-        if (!confirm("This will REPLACE all current data with the backup. Are you sure?")) return;
-
-        setImporting(true);
-        setImportStatus('Reading backup file...');
+        setBusy('import');
         try {
-            const text = await file.text();
-            const data = JSON.parse(text);
-
-            if (!data.version || !data.localStorage) {
-                alert('Invalid backup file.');
+            setStatus('Checking backup...');
+            const { entries, records } = decodeCaseBackup(JSON.parse(await file.text()));
+            if (!confirm(`Restore ${records.length} documents and replace this browser’s case data? Restoring signs this browser out of cloud sync.`)) {
+                setStatus('');
                 return;
             }
-
-            // Restore localStorage
-            setImportStatus('Restoring case data...');
-            Object.entries(data.localStorage).forEach(([key, value]) => {
-                localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
-            });
-
-            // Restore vault files if present
-            if (data.vaultFiles && data.vaultFiles.length > 0) {
-                setImportStatus(`Restoring ${data.vaultFiles.length} documents...`);
-                const idb = await openVaultDB();
-                for (const vf of data.vaultFiles) {
-                    try {
-                        const resp = await fetch(vf.dataUrl);
-                        const blob = await resp.blob();
-                        const meta = data.vaultMetadata?.find((m: any) => m.id === vf.id) || {};
-                        const tx = idb.transaction(STORE_NAME, 'readwrite');
-                        tx.objectStore(STORE_NAME).put({ ...meta, id: vf.id, name: vf.name, blob });
-                    } catch (err) {
-                        console.error(`Failed to restore file ${vf.name}`, err);
-                    }
-                }
-            }
-
-            setImportStatus('Done! Reloading...');
-            setTimeout(() => window.location.reload(), 1000);
-        } catch (err) {
-            console.error(err);
-            alert('Import failed. The file may be corrupted.');
-        } finally {
-            setImporting(false);
-        }
+            await auth.authStateReady();
+            if (auth.currentUser) await signOut(auth);
+            await replaceCaseData(entries, records);
+            window.location.reload();
+        } catch (error) {
+            console.error('Restore failed', error);
+            setStatus('Could not restore this backup. Check the file and available browser storage, then try again.');
+        } finally { setBusy(''); }
     };
 
     return (
-        <div className="tool-card" style={{ cursor: 'default' }}>
-            <h2>Data Management</h2>
+        <div className={embedded ? undefined : "tool-card"} style={{ cursor: 'default' }}>
+            {embedded ? <h3>Data Management</h3> : <h2>Data Management</h2>}
             <p>Your data is stored in this browser on this device. Use these tools to back it up or move it.</p>
 
             <div style={{ marginTop: '1.5rem', padding: '1.25rem', backgroundColor: 'var(--surface-raised)', borderRadius: '8px', border: '1px solid var(--border-subtle)' }}>
                 <h3 style={{ marginTop: 0 }}>📦 Backup & Restore</h3>
                 <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>Download everything — case profile, action plan, timeline, expenses, contacts, and uploaded documents — as a single backup file. Import it on any device to pick up where you left off.</p>
                 <div style={{ display: 'flex', gap: '0.75rem', marginTop: '1rem', flexWrap: 'wrap' }}>
-                    <button className="button-primary" onClick={handleExport} disabled={exporting}>
-                        {exporting ? 'Preparing backup...' : '⬇️ Download Full Backup'}
+                    <button className="button-primary" onClick={handleExport} disabled={!!busy}>
+                        {busy === 'export' ? 'Preparing backup...' : '⬇️ Download Full Backup'}
                     </button>
                     <div>
-                        <input type="file" id="import-backup" accept=".json" onChange={handleImport} style={{ display: 'none' }} />
+                        <input type="file" id="import-backup" disabled={!!busy} accept=".json" onChange={handleImport} style={{ display: 'none' }} />
                         <label htmlFor="import-backup" className="button-secondary" style={{ cursor: 'pointer', display: 'inline-block' }}>
-                            {importing ? 'Importing...' : '⬆️ Import Backup File'}
+                            {busy === 'import' ? 'Importing...' : '⬆️ Import Backup File'}
                         </label>
                     </div>
                 </div>
-                {importStatus && <p style={{ fontSize: '0.85rem', color: 'var(--accent)', marginTop: '0.5rem' }}>{importStatus}</p>}
+                {status && <p role="status" style={{ fontSize: '0.85rem', color: 'var(--accent)', marginTop: '0.5rem' }}>{status}</p>}
                 <p style={{ fontSize: '0.8rem', color: 'var(--text-tertiary)', marginTop: '0.75rem' }}>Note: Very large files (40MB+ PDFs) may make the backup file big. The backup includes your actual documents so nothing is lost.</p>
             </div>
 
             <div style={{ marginTop: '1.5rem', padding: '1.25rem', border: '1px solid #ffccbc', backgroundColor: '#fff3e0', borderRadius: '8px' }}>
                 <h3 style={{ color: '#d84315', marginTop: 0 }}>⚠️ Danger Zone</h3>
                 <p>This will permanently delete all data stored in this browser. Make sure you have a backup first.</p>
-                <button className="button-danger" onClick={clearData}>Wipe All Local Data</button>
+                <button className="button-danger" onClick={clearData} disabled={!!busy}>Wipe All Local Data</button>
             </div>
         </div>
     );
 };
 
 const OnboardingWizard: React.FC<{ onComplete: (p: CaseProfile) => void, onPreventionClick?: () => void }> = ({ onComplete, onPreventionClick }) => {
+    const [useAnalysis, setUseAnalysis] = useState(true);
     const [step, setStep] = useState(0);
     const [data, setData] = useState<Partial<CaseProfile>>({ completedActions: [] });
     const [analyzingDoc, setAnalyzingDoc] = useState(false);
 
+    const [uploadStatus, setUploadStatus] = useState('');
     const next = () => setStep(s => s + 1);
 
     const handleActionToggle = (action: string) => {
@@ -5910,55 +5693,31 @@ const OnboardingWizard: React.FC<{ onComplete: (p: CaseProfile) => void, onPreve
     };
     
     const handleDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        if (e.target.files?.[0]) {
-            setAnalyzingDoc(true);
-            const file = e.target.files[0];
-            try {
-                 const base64 = await fileToBase64(file);
-                 const prompt = `
-                 Analyze this legal document. Extract:
-                 1. "type": Document Type (Court Order, Report, etc.)
-                 2. "date": The specific date written ON the document (YYYY-MM-DD). If multiple, choose the filing date.
-                 3. "summary": One sentence summary.
-                 Return JSON.
-                 `;
-                 
-                 const result = await ai.models.generateContent({
-                    model: "gemini-2.5-pro",
-                    contents: [
-                        { inlineData: { mimeType: file.type, data: base64 } },
-                        { text: prompt }
-                    ],
-                    config: { responseMimeType: "application/json" }
-                 });
-                 
-                 const text = result.text;
-                 const analysis = text ? JSON.parse(text) : {};
-                 
-                 const vaultDoc: VaultDocument = {
-                    id: Date.now().toString(),
-                    name: file.name,
-                    type: analysis.type || 'Initial Evidence',
-                    date: analysis.date || new Date().toISOString().split('T')[0],
-                    summary: analysis.summary || 'Uploaded during setup',
-                    extractedText: '',
-                    fileType: file.type,
-                    size: file.size,
-                    uploadedAt: new Date().toISOString()
-                };
-                
-                if (auth.currentUser) {
-                    await setDoc(doc(db, `users/${auth.currentUser.uid}/documents`, vaultDoc.id), vaultDoc);
-                }
-                await saveFileToLocalVault(vaultDoc, file);
-                
-                alert(`Analyzed & Saved: ${vaultDoc.type} (${vaultDoc.date})`);
-            } catch (err) {
-                console.error(err);
-                alert("Failed to analyze document, but saved locally.");
-            } finally {
-                setAnalyzingDoc(false);
+        const file = e.currentTarget.files?.[0];
+        e.currentTarget.value = '';
+        if (!file) return;
+        const uid = caseUser()?.uid;
+        setAnalyzingDoc(true);
+        setUploadStatus(`Saving ${file.name}...`);
+        try {
+            let document = await saveOriginal(file, 'Initial Evidence');
+            syncVaultMetadata(document, uid);
+            if (!useAnalysis) {
+                setUploadStatus(`Saved ${file.name}.`);
+                return;
             }
+            setUploadStatus(`Saved ${file.name}. Analyzing document...`);
+            try {
+                document = (await analyzeOriginal(file, document)).document;
+                syncVaultMetadata(document, uid);
+                setUploadStatus(`Saved ${file.name} with its analysis.`);
+            } catch {
+                setUploadStatus(`Saved ${file.name}. Document analysis is unavailable.`);
+            }
+        } catch {
+            setUploadStatus(`Could not save ${file.name}. Check available browser storage and try again.`);
+        } finally {
+            setAnalyzingDoc(false);
         }
     };
 
@@ -6065,9 +5824,10 @@ const OnboardingWizard: React.FC<{ onComplete: (p: CaseProfile) => void, onPreve
                         </div>
 
                         <label>Upload Key Documents (Optional)</label>
-                        <p style={{fontSize: '0.9rem', color: 'var(--text-secondary)'}}>Court orders or police reports will be analyzed and saved to your Vault.</p>
-                        <input type="file" onChange={handleDocUpload} accept=".pdf,image/*" style={{ marginBottom: '0.5rem' }} />
-                        {analyzingDoc && <div style={{ fontSize: '0.8rem', color: 'var(--accent)' }}>Analyzing document... please wait...</div>}
+                        <label><input type="checkbox" checked={useAnalysis} onChange={e => setUseAnalysis(e.target.checked)} /> Analyze with AI</label>
+                        <p style={{fontSize: '0.9rem', color: 'var(--text-secondary)'}}>Court orders or police reports are saved to your Vault.</p>
+                        <input type="file" disabled={analyzingDoc} onChange={handleDocUpload} accept=".pdf,image/*" style={{ marginBottom: '0.5rem' }} />
+                        {uploadStatus && <div role="status" style={{ fontSize: '0.8rem', color: 'var(--accent)' }}>{uploadStatus}</div>}
                     
                         <label style={{marginTop: '1rem', display: 'block'}}>Is there anything else?</label>
                         <p style={{fontSize: '0.9rem', color: 'var(--text-secondary)'}}>Context affects strategy (e.g., "Child has medical needs," "History of domestic violence," "Abductor has dual citizenship").</p>
@@ -6243,29 +6003,31 @@ Format the response as a clear, easy-to-follow list. Use markdown for formatting
 
 // --- CONTACT LIST BUILDER ---
 const ContactListBuilder: React.FC<{ profile: CaseProfile }> = ({ profile }) => {
-    const [contacts, setContacts] = useState<ContactEntry[]>([]);
+    const [contacts, setContacts] = useState<ContactEntry[]>(() => JSON.parse(localStorage.getItem('caseContacts') || '[]'));
     const [newContact, setNewContact] = useState<Partial<ContactEntry>>({ role: '' });
     const [suggesting, setSuggesting] = useState(false);
 
     useEffect(() => {
-        const saved = localStorage.getItem('caseContacts');
-        if (saved) setContacts(JSON.parse(saved));
-        if (auth.currentUser) {
-            getDocs(query(collection(db, `users/${auth.currentUser.uid}/contacts`))).then(snap => {
-                if (!snap.empty) {
-                    const cloudContacts = snap.docs.map(d => d.data() as ContactEntry);
-                    if (cloudContacts.length > 0) setContacts(cloudContacts);
+        let active = true;
+        const uid = caseUser()?.uid;
+        if (uid) {
+            getDocs(query(collection(db, `users/${uid}/contacts`))).then(snap => {
+                if (active && uid === caseUser()?.uid && !snap.empty) {
+                    const remote = snap.docs.map(d => d.data() as ContactEntry);
+                    setContacts(local => Array.from(new Map([...remote, ...local].map(c => [c.id, c])).values()));
                 }
             }).catch(() => {});
         }
+        return () => { active = false; };
     }, []);
 
     useEffect(() => {
         localStorage.setItem('caseContacts', JSON.stringify(contacts));
-        if (auth.currentUser && contacts.length > 0) {
+        const uid = caseUser()?.uid;
+        if (uid && contacts.length > 0) {
             const batch = writeBatch(db);
             contacts.forEach(c => {
-                const ref = doc(db, `users/${auth.currentUser!.uid}/contacts`, c.id);
+                const ref = doc(db, `users/${uid}/contacts`, c.id);
                 batch.set(ref, c);
             });
             batch.commit().catch(e => console.error("Contact sync failed", e));
@@ -6583,7 +6345,7 @@ const HowItWorks: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     <li>If you clear your browser data or use a different computer, it's gone</li>
                     <li>Use the <strong>same browser on the same machine</strong>, or export a backup from Data Management</li>
                     <li>Signing in with Google syncs some structured records to Firebase</li>
-                    <li>AI features send the information or documents you choose to analyze to Google Gemini for processing</li>
+                    <li>AI features send the information or documents you choose to analyze to Google Gemini or an AI provider through OpenRouter for processing</li>
                     <li>Campaign pages publish the information you choose to include</li>
                     <li>Google Analytics and Vercel Analytics collect usage data</li>
                 </ul>
@@ -6653,15 +6415,15 @@ const WelcomeDisclaimer: React.FC<{ onDismiss: () => void }> = ({ onDismiss }) =
 // --- MAIN APP COMPONENT ---
 
 const App: React.FC = () => {
-    const [view, setView] = useState<View>('onboarding');
     const [aiUnavailable, setAiUnavailable] = useState(false);
     useEffect(() => {
         fetch('/api/ai').then(r => r.json()).then(status => setAiUnavailable(!status.enabled)).catch(() => setAiUnavailable(true));
     }, []);
-    const [caseProfile, setCaseProfile] = useState<CaseProfile>({
+    const [caseProfile, setCaseProfile] = useState<CaseProfile>(() => JSON.parse(localStorage.getItem('recoveryHubProfile') || 'null') || {
         childName: '', fromCountry: '', toCountry: '', abductionDate: '', custodyStatus: 'no-order', parentRole: 'mother', isProfileComplete: false
     });
-    const [items, setItems] = useState<ActionItem[]>([]);
+    const [view, setView] = useState<View>(() => caseProfile.isProfileComplete ? 'dashboard' : 'onboarding');
+    const [items, setItems] = useState<ActionItem[]>(() => JSON.parse(localStorage.getItem('recoveryHubItems') || '[]'));
     const [user, setUser] = useState<User | null>(null);
     const [isGeneratingPlan, setIsGeneratingPlan] = useState(false);
     const [showDisclaimer, setShowDisclaimer] = useState(() => !localStorage.getItem('recoveryHubDisclaimerSeen'));
@@ -6671,58 +6433,115 @@ const App: React.FC = () => {
         setShowDisclaimer(false);
     };
 
-    // --- CLOUD SYNC MANAGER ---
-    const syncDataToCloud = async (profile: CaseProfile, tasks: ActionItem[]) => {
-        if (!auth.currentUser) return;
-        const uid = auth.currentUser.uid;
-        try {
-            await setDoc(doc(db, `users/${uid}/profile/data`), profile);
-            await setDoc(doc(db, `users/${uid}/data/tasks`), { items: tasks });
-        } catch (e) { console.error("Sync failed", e); }
-    };
+    const [loadedUid, setLoadedUid] = useState<string | null>(null);
+    const latest = useRef({ caseProfile, items });
+    latest.current = { caseProfile, items };
 
-    const loadDataFromCloud = async (uid: string) => {
-        try {
-            const profileSnap = await getDoc(doc(db, `users/${uid}/profile/data`));
-            if (profileSnap.exists()) {
-                const data = profileSnap.data() as CaseProfile;
-                setCaseProfile(data);
-                if (data.isProfileComplete) setView('dashboard');
-            }
-            const tasksSnap = await getDoc(doc(db, `users/${uid}/data/tasks`));
-            if (tasksSnap.exists()) {
-                setItems(tasksSnap.data().items);
-            }
-        } catch (e) { console.error("Load failed", e); }
-    };
+    const cloudValues = useRef<{ profile?: string; tasks?: string }>({});
+    useEffect(() => {
+        const persist = (field: 'profile' | 'tasks', key: string, value: unknown) => {
+            const raw = JSON.stringify(value);
+            if (localStorage.getItem(key) === raw) return;
+            const uid = localStorage.getItem(caseOwnerKey);
+            if (uid && (!caseUser() || cloudValues.current[field] !== caseFingerprint(value))) localStorage.setItem(pendingSyncKey(uid, field), crypto.randomUUID());
+            localStorage.setItem(key, raw);
+        };
+        if (caseProfile.isProfileComplete) persist('profile', 'recoveryHubProfile', caseProfile);
+        if (items.length || localStorage.getItem('recoveryHubItems') !== null) persist('tasks', 'recoveryHubItems', items);
+    }, [caseProfile, items]);
 
     useEffect(() => {
-        const saved = localStorage.getItem('recoveryHubProfile');
-        if (saved) setCaseProfile(JSON.parse(saved));
-        
-        const savedItems = localStorage.getItem('recoveryHubItems');
-        if (savedItems) setItems(JSON.parse(savedItems));
-
-        const unsubscribe = onAuthStateChanged(auth, (u) => {
-            setUser(u);
-            if (u) { loadDataFromCloud(u.uid); }
-        });
-        return () => unsubscribe();
+        let generation = 0;
+        const hydrate = async (identity: User | null) => {
+            const request = ++generation;
+            setLoadedUid(null);
+            cloudCaseUid = null;
+            const signedIn = identity?.isAnonymous ? null : identity;
+            setUser(null);
+            if (!signedIn) return;
+            const uid = signedIn.uid;
+            const owner = localStorage.getItem(caseOwnerKey);
+            const starting = latest.current;
+            cloudValues.current = {};
+            try {
+                if (caseAccountDecision(owner, uid, false, false) === 'different-account') {
+                    await signOut(auth);
+                    alert('This browser holds a case linked to another Google account. Your local case is saved. Sign in with its original account, or open the other account in a separate browser profile.');
+                    return;
+                }
+                const [profile, tasks] = await Promise.all([
+                    getDocFromServer(doc(db, `users/${uid}/profile/data`)),
+                    getDocFromServer(doc(db, `users/${uid}/data/tasks`)),
+                ]);
+                if (generation !== request || auth.currentUser?.uid !== uid) return;
+                const local = latest.current;
+                const remoteTasks = tasks.exists() ? tasks.data().items : [];
+                const localWork = local.caseProfile.isProfileComplete || local.items.length > 0 ||
+                    ['caseLogs', 'caseContacts', 'caseExpenses'].some(key => JSON.parse(localStorage.getItem(key) || '[]').length > 0) ||
+                    (!owner && (await getFilesFromLocalVault()).length > 0);
+                if (generation !== request || auth.currentUser?.uid !== uid) return;
+                const conflict = (profile.exists() && caseFingerprint(profile.data()) !== caseFingerprint(local.caseProfile)) ||
+                    (tasks.exists() && caseFingerprint(remoteTasks) !== caseFingerprint(local.items));
+                const choice = caseAccountDecision(localStorage.getItem(caseOwnerKey), uid, localWork, conflict);
+                if (choice === 'different-account') { await signOut(auth); return; }
+                const useLocal = choice === 'choose-local-or-separate';
+                if (useLocal && !confirm('This browser and Google account have different case data. Use this browser’s profile and tasks for this account, replacing the cloud copies? Cancel to stay signed out and keep both copies.')) {
+                    await signOut(auth);
+                    return;
+                }
+                if (useLocal) {
+                    if (local.caseProfile.isProfileComplete) localStorage.setItem(pendingSyncKey(uid, 'profile'), crypto.randomUUID());
+                    localStorage.setItem(pendingSyncKey(uid, 'tasks'), crypto.randomUUID());
+                }
+                localStorage.setItem(caseOwnerKey, uid);
+                cloudCaseUid = uid;
+                setUser(signedIn);
+                cloudValues.current = {
+                    profile: profile.exists() ? caseFingerprint(profile.data()) : undefined,
+                    tasks: tasks.exists() ? caseFingerprint(tasks.data().items) : undefined,
+                };
+                // A previous write may have reached the server just before the browser closed.
+                if (cloudValues.current.profile === caseFingerprint(latest.current.caseProfile)) localStorage.removeItem(pendingSyncKey(uid, 'profile'));
+                if (cloudValues.current.tasks === caseFingerprint(latest.current.items)) localStorage.removeItem(pendingSyncKey(uid, 'tasks'));
+                if (profile.exists() && !localStorage.getItem(pendingSyncKey(uid, 'profile')) && latest.current.caseProfile === starting.caseProfile) {
+                    const remote = profile.data() as CaseProfile;
+                    setCaseProfile(remote);
+                    if (remote.isProfileComplete) setView(v => v === 'onboarding' ? 'dashboard' : v);
+                }
+                if (tasks.exists() && !localStorage.getItem(pendingSyncKey(uid, 'tasks')) && Array.isArray(tasks.data().items) && latest.current.items === starting.items) {
+                    setItems(tasks.data().items);
+                }
+                setLoadedUid(uid);
+            } catch (error) {
+                console.warn('Cloud case unavailable; local case retained', error);
+            }
+        };
+        const unsubscribe = onAuthStateChanged(auth, hydrate);
+        const retry = () => { void hydrate(auth.currentUser); };
+        window.addEventListener('online', retry);
+        return () => { generation++; unsubscribe(); window.removeEventListener('online', retry); };
     }, []);
 
     useEffect(() => {
-        if (caseProfile.isProfileComplete) {
-            localStorage.setItem('recoveryHubProfile', JSON.stringify(caseProfile));
-            if (user) syncDataToCloud(caseProfile, items);
-        }
-    }, [caseProfile, user]); 
-
-    useEffect(() => {
-        if (items.length > 0) {
-            localStorage.setItem('recoveryHubItems', JSON.stringify(items));
-             if (user) syncDataToCloud(caseProfile, items);
-        }
-    }, [items, user]);
+        if (!loadedUid || loadedUid !== caseUser()?.uid) return;
+        const sync = (field: 'profile' | 'tasks', value: unknown) => {
+            const raw = caseFingerprint(value);
+            const key = pendingSyncKey(loadedUid, field);
+            const revision = localStorage.getItem(key);
+            if (cloudValues.current[field] === raw) return;
+            const isProfile = field === 'profile';
+            const target = doc(db, `users/${loadedUid}/${isProfile ? 'profile/data' : 'data/tasks'}`);
+            cloudValues.current[field] = raw;
+            void setDoc(target, isProfile ? caseProfile : { items }).then(() => {
+                if (revision && localStorage.getItem(key) === revision) localStorage.removeItem(key);
+            }).catch(error => {
+                if (caseUser()?.uid === loadedUid && cloudValues.current[field] === raw) delete cloudValues.current[field];
+                console.warn('Cloud sync failed', error);
+            });
+        };
+        if (caseProfile.isProfileComplete) sync('profile', caseProfile);
+        sync('tasks', items);
+    }, [caseProfile, items, loadedUid]);
 
     // Track last active view for "pick up where you left off"
     useEffect(() => {
@@ -6877,7 +6696,7 @@ const App: React.FC = () => {
             }
         } catch (e) {
             console.error("Failed to generate plan", e);
-            setItems([{ id: '1', category: 'Legal', task: 'File Police Report', description: 'Go to local station immediately.', priority: 'Immediate', completed: false }]);
+            alert('Could not generate an action plan. Your existing tasks are saved. You can try again or add a task manually.');
         } finally {
             setIsGeneratingPlan(false);
         }
